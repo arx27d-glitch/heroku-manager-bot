@@ -1,10 +1,12 @@
 """Heroku Manager Telegram Bot — apna poora Heroku account Telegram se 24/7 control karo."""
+import asyncio
 import html
 import io
 import logging
+import sys
 import time
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update
 from telegram.constants import ParseMode
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, filters
 
@@ -17,6 +19,7 @@ log = logging.getLogger("heroku-bot")
 
 hk = Heroku(config.HEROKU_API_KEY)
 OWNER = filters.User(user_id=config.OWNER_IDS)
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 COMMANDS = [
     ("help", "Saare commands"),
@@ -59,7 +62,7 @@ def ftime(s) -> str:
 
 async def send(update: Update, text: str, **kw):
     await update.effective_message.reply_text(
-        text, parse_mode=ParseMode.HTML, disable_web_page_preview=True, **kw
+        text, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW, **kw
     )
 
 
@@ -390,7 +393,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif data.startswith("m:"):
             app = data[2:]
             await q.edit_message_text(await text_info(app), parse_mode=ParseMode.HTML,
-                                      reply_markup=app_menu(app), disable_web_page_preview=True)
+                                      reply_markup=app_menu(app), link_preview_options=NO_PREVIEW)
         elif data.startswith("x:"):
             _, action, app = data.split(":", 2)
             if action == "info":
@@ -491,7 +494,9 @@ def main():
 
     app.job_queue.run_repeating(monitor_job, interval=config.MONITOR_INTERVAL * 60, first=60)
 
-    log.info("Bot start ho raha hai...")
+    log.info("Bot start ho raha hai... (Python %s)", sys.version.split()[0])
+    # Python 3.14+ mein default event loop nahi hota, isliye khud banate hain
+    asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 
 
