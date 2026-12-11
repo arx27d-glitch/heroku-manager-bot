@@ -32,10 +32,12 @@ Heroku Dashboard → **Account Settings** → **API Key** → *Reveal*.
 
 ## 2. Heroku par deploy karo
 
+> **Stack:** Ye bot **heroku-26** stack par chalta hai (Python 3.13). Agar aapka app abhi heroku-24 par hai, to Dashboard → Settings → Stack mein upgrade karo, ya `heroku stack:set heroku-26 -a <app>` chalao, phir dobara deploy karo.
+
 ### Option 1 — Heroku CLI
 ```bash
 git init && git add . && git commit -m "heroku manager bot"
-heroku create my-heroku-manager-bot
+heroku create my-heroku-manager-bot --stack heroku-26
 heroku config:set BOT_TOKEN=xxx HEROKU_API_KEY=xxx OWNER_ID=123456789 SELF_APP_NAME=my-heroku-manager-bot
 git push heroku main
 heroku ps:scale worker=1
@@ -100,7 +102,25 @@ Phir Telegram par apne bot ko `/start` bhejo.
 
 ---
 
-## 5. Security
+## 5. Bot reply nahi de raha? (Troubleshooting)
+
+1. **Worker ON hai?** Resources tab → `worker python bot.py` ka toggle ON hona chahiye. GitHub se deploy karne par Heroku ise khud ON nahi karta.
+2. **Logs dekho:** Dashboard → More → View logs (ya `heroku logs --tail`).
+
+| Logs mein ye dikhe | Matlab / Fix |
+|---|---|
+| Kuch bhi `bot.py` ka nahi | Worker OFF hai, upar step 1 dekho |
+| `[CONFIG ERROR] ...` | Jo variable likha hai use sahi karo |
+| `✅ Telegram se connect ho gaya: @xyz` | Bot chal raha hai. Check karo ki aap **@xyz** ko hi message kar rahe ho |
+| `Non-owner message from user_id=...` | `OWNER_ID` galat hai. Logs wala number daalo |
+| `CONFLICT` | Same token kahin aur bhi chal raha hai, wahan band karo |
+| `Unauthorized` / `InvalidToken` | `BOT_TOKEN` galat hai |
+| `Heroku API key mein problem` | `HEROKU_API_KEY` dobara banao |
+| `Build failed` | Saari files (Procfile, requirements.txt) repo ke **root** mein honi chahiye, kisi folder ke andar nahi |
+
+`/id` command sabke liye kaam karta hai. Isse apna Telegram ID dekh sakte ho.
+
+## 6. Security
 
 - Bot **sirf `OWNER_ID`** wale users ki baat sunta hai. Baaki logon ko sirf unka ID dikhta hai.
 - `/config` mein values masked dikhti hain.

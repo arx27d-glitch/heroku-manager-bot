@@ -175,7 +175,24 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def not_owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await send(update, f"⛔ Ye private bot hai.\nAapka Telegram ID: <code>{update.effective_user.id}</code>")
+    uid = update.effective_user.id if update.effective_user else "?"
+    log.warning("Non-owner message from user_id=%s (OWNER_ID=%s)", uid, config.OWNER_IDS)
+    await send(update, f"⛔ Aap is bot ke owner nahi ho.\n"
+                       f"Aapka Telegram ID: <code>{uid}</code>\n\n"
+                       f"Agar ye aapka bot hai to Heroku Config Vars mein "
+                       f"<code>OWNER_ID={uid}</code> set karo.")
+
+
+async def id_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await send(update, f"🆔 Aapka Telegram ID: <code>{update.effective_user.id}</code>")
+
+
+async def log_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Har aane wala message logs mein dikhe (debugging ke liye)."""
+    u = update.effective_user
+    m = update.effective_message
+    if u and m and m.text:
+        log.info("Message from %s (id=%s): %s", u.username or u.first_name, u.id, m.text[:50])
 
 
 @heroku_cmd()
@@ -422,6 +439,13 @@ async def monitor_job(context: ContextTypes.DEFAULT_TYPE):
 
 # ------------------------------------------------------------------ startup
 async def post_init(application: Application):
+    me = await application.bot.get_me()
+    log.info("✅ Telegram se connect ho gaya: @%s (id=%s)", me.username, me.id)
+    try:
+        a = await hk.account()
+        log.info("✅ Heroku API key sahi hai: %s", a["email"])
+    except HerokuError as e:
+        log.error("❌ Heroku API key mein problem: %s", e)
     await application.bot.set_my_commands([BotCommand(c, d[:256]) for c, d in COMMANDS])
     if config.STARTUP_NOTIFY:
         for uid in config.OWNER_IDS:
@@ -432,11 +456,25 @@ async def post_init(application: Application):
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    from telegram.error import Conflict
+    if isinstance(context.error, Conflict):
+        log.error("❌ CONFLICT: Yahi BOT_TOKEN kahin aur bhi chal raha hai (dusra Heroku app, "
+                  "PC ya VPS). Wahan bot band karo, sirf ek jagah chalna chahiye.")
+        return
     log.error("Unhandled error", exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text(f"⚠️ Error: {context.error}")
+        except Exception:
+            pass
 
 
 def main():
     app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).build()
+
+    from telegram.ext import MessageHandler
+    app.add_handler(MessageHandler(filters.ALL, log_update), group=-1)  # sirf logging
+    app.add_handler(CommandHandler("id", id_cmd))
 
     handlers = {
         "start": start, "help": help_cmd, "account": account, "apps": apps, "app": app_cmd,
@@ -447,7 +485,7 @@ def main():
     }
     for name, fn in handlers.items():
         app.add_handler(CommandHandler(name, fn, filters=OWNER))
-    app.add_handler(CommandHandler("start", not_owner))  # baaki logon ke liye
+    app.add_handler(MessageHandler(filters.COMMAND & ~OWNER, not_owner))  # baaki logon ke liye
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_error_handler(on_error)
 

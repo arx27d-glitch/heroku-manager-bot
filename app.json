@@ -1,20 +1,63 @@
 {
   "name": "Heroku Manager Telegram Bot",
   "description": "Telegram se apna poora Heroku account control karo: restart, redeploy, logs, config vars, scaling aur crashed dynos ka auto-restart.",
-  "keywords": ["telegram", "bot", "heroku", "manager"],
+  "keywords": [
+    "telegram",
+    "bot",
+    "heroku",
+    "manager"
+  ],
+  "stack": "heroku-26",
   "env": {
-    "BOT_TOKEN": { "description": "@BotFather se mila bot token", "required": true },
-    "HEROKU_API_KEY": { "description": "Heroku API key (heroku authorizations:create)", "required": true },
-    "OWNER_ID": { "description": "Aapka Telegram user ID (kai ho to comma se alag)", "required": true },
-    "SELF_APP_NAME": { "description": "Is bot wale Heroku app ka naam", "required": false },
-    "AUTO_RESTART_CRASHED": { "description": "Crashed dynos khud restart karein? true/false", "value": "true", "required": false },
-    "MONITOR_INTERVAL": { "description": "Kitne minute mein check kare", "value": "5", "required": false },
-    "WATCH_APPS": { "description": "Sirf in apps ko monitor karo (comma se alag). Khali = saare.", "required": false },
-    "LOG_LINES": { "description": "Default log lines", "value": "100", "required": false },
-    "STARTUP_NOTIFY": { "description": "Bot start hone par message bheje?", "value": "true", "required": false }
+    "BOT_TOKEN": {
+      "description": "@BotFather se mila bot token",
+      "required": true
+    },
+    "HEROKU_API_KEY": {
+      "description": "Heroku API key (heroku authorizations:create)",
+      "required": true
+    },
+    "OWNER_ID": {
+      "description": "Aapka Telegram user ID (kai ho to comma se alag)",
+      "required": true
+    },
+    "SELF_APP_NAME": {
+      "description": "Is bot wale Heroku app ka naam",
+      "required": false
+    },
+    "AUTO_RESTART_CRASHED": {
+      "description": "Crashed dynos khud restart karein? true/false",
+      "value": "true",
+      "required": false
+    },
+    "MONITOR_INTERVAL": {
+      "description": "Kitne minute mein check kare",
+      "value": "5",
+      "required": false
+    },
+    "WATCH_APPS": {
+      "description": "Sirf in apps ko monitor karo (comma se alag). Khali = saare.",
+      "required": false
+    },
+    "LOG_LINES": {
+      "description": "Default log lines",
+      "value": "100",
+      "required": false
+    },
+    "STARTUP_NOTIFY": {
+      "description": "Bot start hone par message bheje?",
+      "value": "true",
+      "required": false
+    }
   },
   "formation": {
-    "worker": { "quantity": 1 }
+    "worker": {
+      "quantity": 1
+    }
   },
-  "buildpacks": [{ "url": "heroku/python" }]
+  "buildpacks": [
+    {
+      "url": "heroku/python"
+    }
+  ]
 }
