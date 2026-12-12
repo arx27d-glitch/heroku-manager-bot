@@ -10,7 +10,16 @@ Control your **entire Heroku account from Telegram**, 24/7. You never need to op
 - Auto-restart of crashed dynos with a notification.
 - Premium-looking UI: colored buttons and **Telegram Premium custom emojis** (normal emojis when the owner has no Premium).
 
-The bot uses the official Heroku Platform API with an **API key**. It never needs your email, password or OTP, and it never has to re-login.
+The bot uses the official Heroku Platform API with an **API key**. It never needs anyone's email, password or OTP, and it never has to re-login.
+
+## How multi-user works
+
+- **Every user links their own Heroku API key** (one Heroku account per user). Only that user can control that account.
+- The owner of a Heroku account can add **admins** with `/addadmin <id or @username>` or the **Admins** button. Admins get full control of that one Heroku account. Only the account owner can add or remove admins.
+- Users who are admins of someone else's account see a **Switch Heroku account** button.
+- Keys are stored **encrypted** (Fernet) in **MongoDB**. Nobody, including the bot owner, can read a key through the bot.
+- The bot owner (`OWNER_ID`) has an **Owner Panel**: stats, user list, `/ban`, `/unban`, `/broadcast`.
+- **Logger group**: new users, linked/unlinked accounts, admin changes, deploys and deletions are posted there. No secrets are ever logged.
 
 ## 1. Required variables
 
@@ -18,38 +27,34 @@ The bot uses the official Heroku Platform API with an **API key**. It never need
 |---|---|
 | `BOT_TOKEN` | Telegram, @BotFather, `/newbot` |
 | `OWNER_ID` | Telegram, message @userinfobot (or send `/id` to your bot) |
-| `HEROKU_API_KEY` | `heroku authorizations:create -d "Telegram bot"` (token does not expire) or Dashboard, Account settings, API Key |
+| `MONGODB_URI` | Free MongoDB Atlas (M0) cluster, Connect, Drivers, copy the `mongodb+srv://...` string. Allow network access `0.0.0.0/0` (Heroku has no fixed IP) |
+| `ENCRYPTION_KEY` | Recommended. Run `python -c "from cryptography.fernet import Fernet;print(Fernet.generate_key().decode())"`. **Save it**: if you lose it, users must re-link their keys |
 
 ## 2. Deploy
 
 1. Upload **all files** (including the hidden `.python-version` and `.gitignore`) to the **root** of a GitHub repo.
-2. Heroku: New app, stack **heroku-26**, Settings, Config Vars: add the 3 required variables (plus `SELF_APP_NAME` = your app name).
-3. Deploy tab: Deploy Branch.
-4. Resources tab: turn **worker** ON.
-5. Send `/start` to your bot.
-
-CLI alternative:
-```bash
-heroku create my-heroku-manager-bot --stack heroku-26
-heroku config:set BOT_TOKEN=xxx HEROKU_API_KEY=xxx OWNER_ID=123 SELF_APP_NAME=my-heroku-manager-bot
-git push heroku main && heroku ps:scale worker=1
-```
+2. Heroku: New app, stack **heroku-26**, Settings, Config Vars: add the required variables (plus `SELF_APP_NAME` = your app name).
+3. Deploy tab: Deploy Branch. Resources tab: turn **worker** ON.
+4. Send `/start` to your bot and link your Heroku API key (or set `HEROKU_API_KEY` once and the owner account is linked automatically).
+5. **Logger group**: create a group, add the bot as admin, then send `/setlogger` inside the group. (Or set `LOG_GROUP_ID`.)
 
 ## 3. All variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `BOT_TOKEN`, `HEROKU_API_KEY`, `OWNER_ID` | required | See above. Several owners: `111,222` |
+| `BOT_TOKEN`, `OWNER_ID`, `MONGODB_URI` | required | See above. Several owners: `OWNER_ID=111,222` |
+| `ENCRYPTION_KEY` | derived from token | Encrypts stored Heroku keys |
+| `LOG_GROUP_ID` | empty | Logger group chat ID (or use `/setlogger`) |
+| `HEROKU_API_KEY` | empty | Optional: auto-links the first owner's account |
+| `MAX_ADMINS` | `5` | Max admins per Heroku account |
 | `SELF_APP_NAME` | empty | App the bot runs on. Protects it from stop, delete, rename and scale-to-0 |
-| `GITHUB_TOKEN` | empty | Only for deploying **private** repos (needs repo read access) |
-| `DEFAULT_REGION` | `us` | `us` or `eu` for new apps |
-| `DEFAULT_STACK` | `heroku-26` | Stack for new apps |
-| `PREMIUM_MODE` | `auto` | `auto` detects the owner's Premium, `on` forces, `off` disables custom emojis |
-| `AUTO_RESTART_CRASHED` | `true` | Restart crashed dynos |
+| `GITHUB_TOKEN` | empty | Only for deploying **private** repos |
+| `DEFAULT_REGION` / `DEFAULT_STACK` | `us` / `heroku-26` | Defaults for new apps |
+| `PREMIUM_MODE` | `auto` | `auto`, `on` or `off` for custom emojis |
+| `AUTO_RESTART_CRASHED` | `true` | Default for newly linked accounts (each user can toggle it) |
 | `MONITOR_INTERVAL` | `5` | Minutes between crash checks |
-| `WATCH_APPS` | all | Comma separated apps to monitor |
 | `LOG_LINES` | `100` | Default log lines |
-| `STARTUP_NOTIFY` | `true` | Message the owner when the bot starts |
+| `STARTUP_NOTIFY` | `true` | Message the owner and log group on start |
 
 ## 4. Using the bot
 
@@ -58,7 +63,8 @@ Send `/start` and use the buttons.
 - **New App**: follow the 5 steps. Paste your variables as `KEY=value` lines, or send a `.env` file. Your messages with secrets are deleted automatically.
 - **My Apps**, then pick an app: every action is a button (Restart, Redeploy, Deploy from GitHub, Logs, Dynos/Scale, Config Vars, Releases, Add-ons, Domains, Maintenance, Stack/Buildpacks, Stop/Start All, Rename, Delete).
 - Dangerous actions (delete, stop, rollback, remove add-on) always ask for confirmation.
-- Commands: `/start` `/apps` `/new` `/logs app [lines]` `/cancel` `/id`.
+- Commands: `/start` `/apps` `/new` `/logs app [lines]` `/addadmin` `/rmadmin` `/admins` `/cancel` `/id`.
+- Owner only: `/stats` `/users` `/ban id` `/unban id` `/broadcast text` `/setlogger`.
 
 ## 5. Premium emojis and colored buttons
 
@@ -74,13 +80,14 @@ Send `/start` and use the buttons.
 | Nothing from `bot.py` | Worker is OFF (Resources tab) |
 | `[CONFIG ERROR]` | Fix the variable it names |
 | `Connected to Telegram as @name` | Running. Make sure you message that bot |
-| `Non-owner message from user_id=...` | `OWNER_ID` is wrong |
+| `Connected to MongoDB` missing / timeout | Check `MONGODB_URI` and Atlas network access (0.0.0.0/0) |
 | `CONFLICT` | The same token is running elsewhere |
-| `Heroku API key problem` | Regenerate `HEROKU_API_KEY` |
+| `cannot be decrypted` | `ENCRYPTION_KEY` or bot token changed; the user must link the key again |
 | Build failed | Files must be in the repo root; check `.python-version` exists |
 
 ## 7. Security
 
-- Only `OWNER_ID` users can use the bot; everyone else only gets their own ID.
+- Each user can only reach their own Heroku account (plus accounts that added them as admin). Banned users are blocked.
+- A leaked MongoDB URI alone does not expose Heroku keys, because they are encrypted. Keep `ENCRYPTION_KEY` secret too.
 - The Heroku API key gives full account access. Keep it only in Config Vars. Revoke with `heroku authorizations:revoke`.
 - Treat the bot token like a password.

@@ -4,6 +4,7 @@ Control your whole Heroku account from Telegram: create/deploy apps from GitHub,
 restart, scale, logs, add-ons, domains, rollback, auto-restart of crashed dynos. 24/7.
 """
 import asyncio
+import contextvars
 import html
 import io
 import logging
@@ -19,6 +20,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
                           MessageHandler, TypeHandler, filters)
 
 import config
+import db as dbm
 from heroku_api import (Heroku, HerokuError, github_default_branch, github_tarball, norm_repo)
 from ui import Ui
 
@@ -26,8 +28,28 @@ logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", le
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("heroku-bot")
 
-hk = Heroku(config.HEROKU_API_KEY)
+store = dbm.DB(config.MONGODB_URI, config.ENC_KEY)
 OWNER = filters.User(user_id=config.OWNER_IDS)
+
+# Per-request context: which Telegram user, which Heroku workspace, which Heroku client.
+_uid = contextvars.ContextVar("uid", default=0)
+_ws = contextvars.ContextVar("ws", default=None)
+_nws = contextvars.ContextVar("nws", default=0)
+_who = contextvars.ContextVar("who", default="?")
+_cur_hk = contextvars.ContextVar("hk", default=None)
+
+
+class _HKProxy:
+    """`hk.something()` always talks to the Heroku account of the current workspace."""
+
+    def __getattr__(self, name):
+        c = _cur_hk.get()
+        if c is None:
+            raise HerokuError("No Heroku account linked. Open the menu and link your API key.")
+        return getattr(c, name)
+
+
+hk = _HKProxy()
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 APP_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{2,29}$")
 VAR_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -72,31 +94,30 @@ def parse_vars(text: str) -> dict:
 
 
 # ------------------------------------------------------------- rendering with safe fallbacks
-def _premium(ctx) -> bool:
+def _premium(ctx, uid) -> bool:
     mode = config.PREMIUM_MODE
     if mode == "on":
         return True
     if mode == "off":
         return False
-    return bool(ctx.application.bot_data.get("premium"))
+    return bool(ctx.application.bot_data.get("prem", {}).get(uid))
 
 
-def _attempts(ctx):
+def _attempts(ctx, uid):
     bd = ctx.application.bot_data
-    emoji = _premium(ctx) and not bd.get("emoji_broken")
+    emoji = _premium(ctx, uid) and not bd.get("emoji_broken")
     styled = not bd.get("style_broken")
-    seq = [(emoji, styled), (False, styled), (False, False)]
     out = []
-    for s in seq:
-        if s not in out:
-            out.append(s)
+    for s_ in [(emoji, styled), (False, styled), (False, False)]:
+        if s_ not in out:
+            out.append(s_)
     return out
 
 
-async def emit(ctx, builder, sender):
+async def emit(ctx, builder, sender, uid):
     """builder(ui) -> (text, rows). sender(text, markup) sends/edits. Retries without fancy features."""
     last = None
-    for emoji, styled in _attempts(ctx):
+    for emoji, styled in _attempts(ctx, uid):
         ui = Ui(emoji, styled)
         text, rows = builder(ui)
         markup = InlineKeyboardMarkup(rows) if rows else None
@@ -133,14 +154,14 @@ async def show(update: Update, ctx, builder, edit: bool = False):
         return await ctx.bot.send_message(chat.id, text, parse_mode=ParseMode.HTML, reply_markup=markup,
                                           link_preview_options=NO_PREVIEW)
 
-    return await emit(ctx, builder, sender)
+    return await emit(ctx, builder, sender, update.effective_user.id)
 
 
 async def post(ctx, chat_id: int, builder):
     async def sender(text, markup):
         return await ctx.bot.send_message(chat_id, text, parse_mode=ParseMode.HTML, reply_markup=markup,
                                           link_preview_options=NO_PREVIEW)
-    return await emit(ctx, builder, sender)
+    return await emit(ctx, builder, sender, chat_id)
 
 
 async def update_msg(ctx, msg, builder):
@@ -148,7 +169,87 @@ async def update_msg(ctx, msg, builder):
         return await ctx.bot.edit_message_text(text, chat_id=msg.chat_id, message_id=msg.message_id,
                                                parse_mode=ParseMode.HTML, reply_markup=markup,
                                                link_preview_options=NO_PREVIEW)
-    return await emit(ctx, builder, sender)
+    return await emit(ctx, builder, sender, msg.chat_id)
+
+
+# ------------------------------------------------------------- auth, workspaces, logger group
+_clients: dict[int, tuple[str, Heroku]] = {}
+
+
+def client_for(ws: dict) -> Heroku:
+    c = _clients.get(ws["_id"])
+    if c and c[0] == ws["key"]:
+        return c[1]
+    try:
+        key = store.dec(ws["key"])
+    except Exception:
+        raise HerokuError("Stored API key cannot be decrypted. Please link your Heroku API key again.")
+    cli = Heroku(key)
+    _clients[ws["_id"]] = (ws["key"], cli)
+    return cli
+
+
+def who_html(u) -> str:
+    uname = f" @{u.username}" if u.username else ""
+    return f"{html.escape(u.full_name)}{uname} (<code>{u.id}</code>)"
+
+
+async def glog(bot, text: str):
+    """Send an event to the logger group (never contains secrets)."""
+    chat = await store.logger_chat() or config.LOG_GROUP_ID
+    if not chat:
+        return
+    try:
+        await bot.send_message(chat, text, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+    except Exception as e:
+        log.warning("Logger group message failed: %s", e)
+
+
+async def bind(u, user: dict | None = None):
+    """Resolve the Heroku workspace this user is currently working on and set the context."""
+    user = user or await store.get_user(u.id) or {}
+    wss = await store.workspaces_for(u.id)
+    ws = None
+    if wss:
+        active = user.get("active")
+        ws = (next((w for w in wss if w["_id"] == active), None)
+              or next((w for w in wss if w["_id"] == u.id), None) or wss[0])
+    _uid.set(u.id)
+    _nws.set(len(wss))
+    _who.set(who_html(u))
+    _cur_hk.set(None)
+    if ws:
+        try:
+            _cur_hk.set(client_for(ws))
+        except HerokuError:
+            ws = None
+    _ws.set(ws)
+    return ws
+
+
+def authed(fn):
+    """Every user may use the bot with THEIR OWN Heroku account. Banned users are blocked."""
+    async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        u = update.effective_user
+        if not u:
+            return
+        user, is_new = await store.touch_user(u)
+        ctx.application.bot_data.setdefault("prem", {})[u.id] = bool(getattr(u, "is_premium", False))
+        if is_new:
+            await glog(ctx.bot, f"🆕 <b>New user</b>: {who_html(u)}")
+        if user.get("banned") and u.id not in config.OWNER_IDS:
+            if update.callback_query:
+                await update.callback_query.answer("You are banned.", show_alert=True)
+            elif update.effective_message:
+                await update.effective_message.reply_text("You are banned from using this bot.")
+            return
+        await bind(u, user)
+        return await fn(update, ctx)
+    return wrapper
+
+
+def is_bot_owner() -> bool:
+    return _uid.get() in config.OWNER_IDS
 
 
 def txt(text: str, rows=None):
@@ -161,30 +262,115 @@ def back_row(ui, to: str = "home", label: str = "Back"):
 
 
 # =============================================================== screens
+def scr_onboard(ui: Ui):
+    text = ui.t(
+        ":star: <b>Welcome to Heroku Control Center</b>\n\n"
+        "Link your Heroku account once, then manage everything from Telegram: create and deploy apps, "
+        "variables, restart, scale, logs and more.\n\n"
+        "<b>How to get your Heroku API key</b>\n"
+        "1. Open dashboard.heroku.com/account and tap <b>Reveal</b> next to API Key\n"
+        "    (or run <code>heroku authorizations:create</code> in the CLI)\n"
+        "2. Tap the button below and paste the key here\n\n"
+        ":cfg: Your key is stored <b>encrypted</b>. Only you (and admins you add) can use it. "
+        "Your message with the key is deleted right away.")
+    rows = [[ui.b("Link Heroku API key", "link", "key", "success")], [ui.b("Help", "help", "info")]]
+    return text, rows
+
+
 def scr_home(ui: Ui):
+    ws, uid = _ws.get(), _uid.get()
+    if not ws:
+        return scr_onboard(ui)
+    mine = ws["_id"] == uid
+    whose = "your Heroku account" if mine else f"{esc(ws.get('owner_name', '?'))}'s Heroku account"
     text = ui.t(
         ":star: <b>Heroku Control Center</b>\n\n"
-        "Manage your whole Heroku account from here. Create apps, deploy from GitHub, "
-        "edit variables, restart, scale and more. No need to open Heroku.")
+        f"Working on {whose}\n<code>{esc(ws.get('email', ''))}</code>\n\n"
+        "Create apps, deploy from GitHub, edit variables, restart, scale and more. No need to open Heroku.")
     rows = [
         [ui.b("My Apps", "apps:0", "apps", "primary"), ui.b("New App", "new", "new", "success")],
         [ui.b("Account", "acct", "acct"), ui.b("Auto-Restart", "mon", "mon")],
-        [ui.b("Help", "help", "info")],
+        [ui.b("Admins", "adm", "ghost"), ui.b("Help", "help", "info")],
     ]
+    if _nws.get() > 1:
+        rows.append([ui.b("Switch Heroku account", "ws", "net")])
+    if mine:
+        rows.append([ui.b("Replace API key", "link", "key"), ui.b("Unlink", "unlink", "del", "danger")])
+    if is_bot_owner():
+        rows.append([ui.b("Owner Panel", "own", "alert", "primary")])
     return text, rows
 
 
 def scr_help(ui: Ui):
     text = ui.t(
         ":info: <b>Help</b>\n\n"
-        ":new: <b>New App</b> - step-by-step wizard: name, region, GitHub repo, variables, deploy.\n"
-        ":apps: <b>My Apps</b> - open any app and control everything with buttons.\n"
-        ":cfg: <b>Config Vars</b> - paste <code>KEY=value</code> lines (or send a .env file) and they are saved.\n"
+        ":key: Link <b>your own</b> Heroku API key. Only you can use your account.\n"
+        ":new: <b>New App</b> - wizard: name, region, GitHub repo, variables, deploy.\n"
+        ":apps: <b>My Apps</b> - every Heroku action is a button.\n"
+        ":cfg: <b>Config Vars</b> - paste <code>KEY=value</code> lines or send a .env file.\n"
+        ":ghost: <b>Admins</b> - give people access to your Heroku through this bot.\n"
         ":mon: <b>Auto-Restart</b> - crashed dynos are restarted automatically.\n\n"
         "<b>Commands</b>\n"
-        "/start or /menu - main menu\n/apps - your apps\n/new - new app wizard\n"
-        "/logs &lt;app&gt; [lines] - logs\n/cancel - cancel current action\n/id - your Telegram ID")
+        "/start - menu | /apps | /new | /logs &lt;app&gt; [lines] | /cancel | /id\n"
+        "/addadmin &lt;id or @username&gt; | /rmadmin &lt;id&gt; | /admins")
     return text, [back_row(ui)]
+
+
+def scr_admins(ui: Ui, ws: dict, mine: bool, infos: dict):
+    ids = ws.get("admins", [])
+    lines = [f":ghost: <b>Admins of this Heroku account</b>",
+             f"Owner: {esc(ws.get('owner_name', '?'))} (<code>{ws['_id']}</code>)"]
+    rows = []
+    if ids:
+        lines.append("\nAdmins (full access to this Heroku account):")
+    for i in ids:
+        d = infos.get(i, {})
+        label = d.get("name") or str(i)
+        un = f" @{d['username']}" if d.get("username") else ""
+        lines.append(f"- {esc(label)}{esc(un)} (<code>{i}</code>)")
+        if mine:
+            rows.append([ui.b(f"Remove {label}"[:40], f"admx:{i}", "del", "danger")])
+    if not ids:
+        lines.append("\nNo admins yet.")
+    if mine:
+        rows.insert(0, [ui.b("Add admin", "admadd", "new", "success")])
+        lines.append(f"\nLimit: {config.MAX_ADMINS}. Only the owner can add or remove admins.")
+    rows.append(back_row(ui))
+    return ui.t("\n".join(lines)), rows
+
+
+def scr_workspaces(ui: Ui, wss: list, current: int):
+    lines = [":net: <b>Choose a Heroku account</b>"]
+    rows = []
+    for w in wss:
+        tag = "yours" if w["_id"] == _uid.get() else f"{w.get('owner_name', '?')}'s"
+        lines.append(f"- {esc(tag)}: <code>{esc(w.get('email', ''))}</code>" + (" (active)" if w["_id"] == current else ""))
+        rows.append([ui.b(f"{tag}: {w.get('email', '')}"[:45], f"wss:{w['_id']}", "check")])
+    rows.append(back_row(ui))
+    return ui.t("\n".join(lines)), rows
+
+
+def scr_owner(ui: Ui, st: dict):
+    text = ui.t(f":alert: <b>Owner Panel</b>\n\nUsers: <b>{st['users']}</b>\nLinked Heroku accounts: "
+                f"<b>{st['workspaces']}</b>\nBanned: <b>{st['banned']}</b>\n\n"
+                "Commands: /ban &lt;id&gt; | /unban &lt;id&gt; | /broadcast &lt;text&gt; | /setlogger (inside your log group)")
+    return text, [[ui.b("Users", "usr:0", "apps", "primary")], back_row(ui)]
+
+
+def scr_users(ui: Ui, users: list, wsids: set, page: int, total: int, size: int):
+    lines = [f":apps: <b>Users</b> ({total}) - page {page + 1}"]
+    for d in users:
+        un = f" @{d['username']}" if d.get("username") else ""
+        flag = " [Heroku]" if d["_id"] in wsids else ""
+        ban = " [BANNED]" if d.get("banned") else ""
+        lines.append(f"- {esc(d.get('name', '?'))}{esc(un)} <code>{d['_id']}</code>{flag}{ban}")
+    nav = []
+    if page > 0:
+        nav.append(ui.b("Prev", f"usr:{page - 1}", "back"))
+    if (page + 1) * size < total:
+        nav.append(ui.b("Next", f"usr:{page + 1}", "up"))
+    rows = ([nav] if nav else []) + [[ui.b("Owner Panel", "own", "alert")]]
+    return ui.t("\n".join(lines)), rows
 
 
 def scr_apps(ui: Ui, names: list[str], page: int):
@@ -584,6 +770,31 @@ async def handle_flow_text(update, ctx, f, text: str):
         ctx.user_data.pop("flow", None)
         await say(update, ctx, f":ok: Buildpacks set ({len(urls)}). Applies on next deploy.",
                   lambda ui: [[ui.b("Back", f"sk:{f['app']}", "back")]])
+    elif k == "setkey":
+        await drop()
+        key = text.strip()
+        if not re.fullmatch(r"[A-Za-z0-9._\-]{20,250}", key):
+            await say(update, ctx, ":warn: That does not look like a Heroku API key. Try again or cancel.",
+                      lambda ui: [[ui.b("Cancel", "cancel", "fail", "danger")]])
+            return
+        tmp = Heroku(key)
+        try:
+            acct = await tmp.account()
+        finally:
+            await tmp.close()
+        u = update.effective_user
+        await store.set_workspace(u.id, key, acct["email"], u.full_name, config.AUTO_RESTART_CRASHED)
+        await store.set_user(u.id, active=u.id)
+        _clients.pop(u.id, None)
+        ctx.user_data.pop("flow", None)
+        await bind(u)
+        await glog(ctx.bot, f"🔗 <b>Heroku linked</b> by {who_html(u)}\nAccount: <code>{esc(acct['email'])}</code>")
+        await say(update, ctx, ":ok: <b>Heroku account linked!</b> Your key is stored encrypted.")
+        await show(update, ctx, scr_home)
+    elif k == "addadmin":
+        res = await do_add_admin(ctx, update.effective_user, text)
+        ctx.user_data.pop("flow", None)
+        await say(update, ctx, res, lambda ui: [[ui.b("Admins", "adm", "ghost")]])
     else:
         await say(update, ctx, ":info: Please use the buttons, or /cancel.")
 
@@ -622,6 +833,7 @@ async def run_deploy(ctx, chat_id: int, f: dict):
     done: list[str] = []          # finished steps (already HTML-safe)
     msg = await post(ctx, chat_id, txt(":bolt: <b>Deploying...</b>"))
     app = f.get("app")
+    await glog(ctx.bot, f"🔥 <b>Deploy started</b> by {_who.get()}\nRepo: <code>{esc(f['repo'])}</code>")
 
     async def working(line: str):
         body = "\n".join(f":ok: {d}" for d in done) + (f"\n:time: {line}" if line else "")
@@ -657,6 +869,7 @@ async def run_deploy(ctx, chat_id: int, f: dict):
                 pass
             raise HerokuError(f"Build {status}.\n{tail}".strip())
         done.append("Build succeeded")
+        await glog(ctx.bot, f"✅ <b>Deployed</b> <code>{esc(app)}</code> for {_who.get()}")
         if f.get("start", True):
             await working("Starting dynos...")
             formation = []
@@ -695,6 +908,8 @@ async def cmd_help(update, ctx):
 
 
 async def cmd_apps(update, ctx):
+    if not _ws.get():
+        return await show(update, ctx, scr_onboard)
     try:
         await open_apps(update, ctx, 0, edit=False)
     except HerokuError as e:
@@ -702,6 +917,8 @@ async def cmd_apps(update, ctx):
 
 
 async def cmd_new(update, ctx):
+    if not _ws.get():
+        return await show(update, ctx, scr_onboard)
     await start_new_wizard(update, ctx, edit=False)
 
 
@@ -725,24 +942,125 @@ async def cmd_id(update, ctx):
     await update.effective_message.reply_text(f"Your Telegram ID: {update.effective_user.id}")
 
 
-async def not_owner(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    u = update.effective_user
-    uid = u.id if u else "?"
-    log.warning("Non-owner message from user_id=%s (OWNER_ID=%s)", uid, config.OWNER_IDS)
-    if update.effective_message:
-        await update.effective_message.reply_text(
-            f"This is a private bot.\nYour Telegram ID: {uid}\n\n"
-            f"If this is your bot, set OWNER_ID={uid} in the Heroku Config Vars.")
+async def do_add_admin(ctx, u, raw: str) -> str:
+    ws = _ws.get()
+    if not ws or ws["_id"] != u.id:
+        return ":warn: Only the person who linked this Heroku account can add admins."
+    raw = raw.strip().split()[0] if raw.strip() else ""
+    if not raw:
+        return ":warn: Send a Telegram user ID or @username."
+    if raw.lstrip("@").isdigit() and not raw.startswith("@"):
+        target = int(raw)
+    else:
+        d = await store.find_username(raw)
+        if not d:
+            return ":warn: I do not know that username yet. Ask them to open this bot once, or use their numeric ID."
+        target = d["_id"]
+    if target == u.id:
+        return ":warn: You are already the owner."
+    if target in ws.get("admins", []):
+        return ":info: That user is already an admin."
+    if len(ws.get("admins", [])) >= config.MAX_ADMINS:
+        return f":warn: Admin limit reached ({config.MAX_ADMINS})."
+    await store.add_admin(u.id, target)
+    ws.setdefault("admins", []).append(target)
+    await glog(ctx.bot, f"➕ <b>Admin added</b>\nOwner: {who_html(u)}\nNew admin ID: <code>{target}</code>")
+    try:
+        await ctx.bot.send_message(target, f"You were added as an admin of {html.escape(u.full_name)}'s Heroku "
+                                           "account. Send /start to open the control panel.")
+    except Exception:
+        pass
+    return f":ok: Added <code>{target}</code> as admin."
 
 
-async def track(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Remember whether the owner has Telegram Premium (needed for custom emojis) + log messages."""
-    u = update.effective_user
-    if u and u.id in config.OWNER_IDS:
-        ctx.application.bot_data["premium"] = bool(getattr(u, "is_premium", False))
-    m = update.effective_message
-    if u and m and m.text:
-        log.info("Message from %s (id=%s): %s", u.username or u.first_name, u.id, m.text[:40])
+async def cmd_addadmin(update, ctx):
+    if not ctx.args:
+        return await say(update, ctx, "Usage: <code>/addadmin 123456789</code> or <code>/addadmin @username</code>")
+    await say(update, ctx, await do_add_admin(ctx, update.effective_user, ctx.args[0]))
+
+
+async def cmd_rmadmin(update, ctx):
+    ws, u = _ws.get(), update.effective_user
+    if not ws or ws["_id"] != u.id:
+        return await say(update, ctx, ":warn: Only the account owner can remove admins.")
+    if not ctx.args or not ctx.args[0].isdigit():
+        return await say(update, ctx, "Usage: <code>/rmadmin 123456789</code>")
+    await store.remove_admin(u.id, int(ctx.args[0]))
+    await glog(ctx.bot, f"➖ <b>Admin removed</b>\nOwner: {who_html(u)}\nAdmin ID: <code>{ctx.args[0]}</code>")
+    await say(update, ctx, ":ok: Removed.")
+
+
+async def cmd_admins(update, ctx):
+    await open_admins(update, ctx, edit=False)
+
+
+async def open_admins(update, ctx, edit=True):
+    ws = _ws.get()
+    if not ws:
+        return await show(update, ctx, scr_onboard, edit=edit)
+    infos = await store.get_users(ws.get("admins", []))
+    mine = ws["_id"] == _uid.get()
+    await show(update, ctx, lambda ui: scr_admins(ui, ws, mine, infos), edit=edit)
+
+
+async def open_owner(update, ctx, edit=True):
+    if not is_bot_owner():
+        return
+    st = await store.stats()
+    await show(update, ctx, lambda ui: scr_owner(ui, st), edit=edit)
+
+
+async def cmd_owner(update, ctx):
+    await open_owner(update, ctx, edit=False)
+
+
+async def cmd_ban(update, ctx, ban: bool = True):
+    if not is_bot_owner():
+        return
+    if not ctx.args or not ctx.args[0].isdigit():
+        return await say(update, ctx, f"Usage: <code>/{'ban' if ban else 'unban'} 123456789</code>")
+    uid = int(ctx.args[0])
+    if uid in config.OWNER_IDS:
+        return await say(update, ctx, ":warn: You cannot ban an owner.")
+    await store.set_user(uid, banned=ban)
+    await glog(ctx.bot, f"{'🚫 <b>Banned</b>' if ban else '✅ <b>Unbanned</b>'} user <code>{uid}</code>")
+    await say(update, ctx, f":ok: User <code>{uid}</code> {'banned' if ban else 'unbanned'}.")
+
+
+async def cmd_unban(update, ctx):
+    await cmd_ban(update, ctx, ban=False)
+
+
+async def cmd_broadcast(update, ctx):
+    if not is_bot_owner():
+        return
+    msg = update.effective_message
+    text = (msg.text or "").partition(" ")[2].strip()
+    if not text:
+        return await say(update, ctx, "Usage: <code>/broadcast your message</code>")
+    sent = failed = 0
+    for uid in await store.all_user_ids():
+        try:
+            await ctx.bot.send_message(uid, text)
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+    await glog(ctx.bot, f"📢 <b>Broadcast</b> sent={sent} failed={failed}")
+    await say(update, ctx, f":ok: Broadcast done. Sent: {sent}, failed: {failed}.")
+
+
+async def cmd_setlogger(update, ctx):
+    """Owner sends /setlogger inside the log group."""
+    u, chat = update.effective_user, update.effective_chat
+    if u.id not in config.OWNER_IDS:
+        return
+    if chat.type == "private":
+        return await update.effective_message.reply_text(
+            "Add me to your log group as admin, then send /setlogger inside that group.")
+    await store.set_logger_chat(chat.id)
+    await update.effective_message.reply_text(f"Logger group set. Chat ID: {chat.id}")
+    await glog(ctx.bot, "✅ <b>Logger group connected.</b> New users, linked accounts, admins and deploys will appear here.")
 
 
 async def send_logs(update, ctx, app: str, lines: int):
@@ -759,9 +1077,6 @@ async def send_logs(update, ctx, app: str, lines: int):
 # =============================================================== buttons
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    if q.from_user.id not in config.OWNER_IDS:
-        await q.answer("Not allowed", show_alert=True)
-        return
     await q.answer()
     p = q.data.split(":")
     try:
@@ -779,6 +1094,8 @@ async def route(update, ctx, v: str, a: list[str]):
 
     if v == "noop":
         return
+    if v not in ("home", "help", "cancel", "link", "own", "usr") and not _ws.get():
+        return await show(update, ctx, scr_onboard, edit=True)
     if v == "home":
         ctx.user_data.pop("flow", None)
         return await open_home(update, ctx)
@@ -799,14 +1116,70 @@ async def route(update, ctx, v: str, a: list[str]):
                          f"2FA: {ac.get('two_factor_authentication')} | Verified: {ac.get('verified')}\n"
                          f"Created: {ftime(ac.get('created_at'))}", lambda ui: [back_row(ui)])
     if v == "mon":
+        ws = _ws.get()
         if a and a[0] in ("0", "1"):
-            ctx.application.bot_data["monitor"] = a[0] == "1"
-        on = ctx.application.bot_data.get("monitor", config.AUTO_RESTART_CRASHED)
+            await store.set_monitor(ws["_id"], a[0] == "1")
+            ws["monitor"] = a[0] == "1"
+        on = ws.get("monitor", True)
         return await show(update, ctx, lambda ui: (
             ui.t(f":mon: <b>Auto-restart crashed dynos</b>: <b>{'ON' if on else 'OFF'}</b>\n"
-                 f"Checked every {config.MONITOR_INTERVAL} min. Apps: {esc(', '.join(config.WATCH_APPS) or 'all')}"),
+                 f"Checked every {config.MONITOR_INTERVAL} min for all apps in this Heroku account."),
             [[ui.b("Turn " + ("OFF" if on else "ON"), f"mon:{0 if on else 1}", "mon", "danger" if on else "success")],
              back_row(ui)]), edit=True)
+
+    # ---- account linking / admins / workspaces ----
+    if v == "link":
+        ws = _ws.get()
+        if ws and ws["_id"] != _uid.get():
+            return await say(update, ctx, ":warn: You are an admin of someone else's account. Switch to your own first.")
+        return await ask(update, ctx, ":key: <b>Send your Heroku API key now.</b>\nI will delete your message right after "
+                                      "reading it and store the key encrypted.", k="setkey")
+    if v == "unlink":
+        return await show(update, ctx, scr_confirm(
+            ":del: Unlink your Heroku account? Your stored key and all your admins are removed. "
+            "Your apps on Heroku are NOT touched.", "unlinkc", "home", "Yes, unlink"), edit=True)
+    if v == "unlinkc":
+        uid = _uid.get()
+        await store.delete_workspace(uid)
+        _clients.pop(uid, None)
+        await glog(ctx.bot, f"🔌 <b>Heroku unlinked</b> by {_who.get()}")
+        _ws.set(None)
+        _cur_hk.set(None)
+        return await show(update, ctx, scr_home, edit=True)
+    if v == "adm":
+        return await open_admins(update, ctx)
+    if v == "admadd":
+        ws = _ws.get()
+        if ws["_id"] != _uid.get():
+            return await say(update, ctx, ":warn: Only the account owner can add admins.")
+        return await ask(update, ctx, ":ghost: Send the new admin's <b>Telegram ID</b> or <b>@username</b>.\n"
+                                      "They get full control of your Heroku through this bot.", k="addadmin")
+    if v == "admx":
+        ws = _ws.get()
+        if ws["_id"] != _uid.get():
+            return
+        await store.remove_admin(ws["_id"], int(a[0]))
+        ws["admins"] = [i for i in ws.get("admins", []) if i != int(a[0])]
+        await glog(ctx.bot, f"➖ <b>Admin removed</b> by {_who.get()}: <code>{a[0]}</code>")
+        return await open_admins(update, ctx)
+    if v == "ws":
+        wss = await store.workspaces_for(_uid.get())
+        cur = _ws.get()["_id"]
+        return await show(update, ctx, lambda ui: scr_workspaces(ui, wss, cur), edit=True)
+    if v == "wss":
+        await store.set_user(_uid.get(), active=int(a[0]))
+        await bind(update.effective_user)
+        return await show(update, ctx, scr_home, edit=True)
+    if v == "own":
+        return await open_owner(update, ctx)
+    if v == "usr":
+        if not is_bot_owner():
+            return
+        page, size = int(a[0]), 15
+        users = await store.users_page(page, size)
+        total = (await store.stats())["users"]
+        wsids = await store.workspace_owner_ids()
+        return await show(update, ctx, lambda ui: scr_users(ui, users, wsids, page, total, size), edit=True)
 
     # ---- new app wizard ----
     if v == "new":
@@ -946,6 +1319,7 @@ async def route(update, ctx, v: str, a: list[str]):
         if block_self(app):
             return
         await hk.delete_app(app)
+        await glog(ctx.bot, f"💀 <b>App deleted</b> <code>{esc(app)}</code> by {_who.get()}")
         return await say(update, ctx, f":ok: <b>{esc(app)}</b> deleted.", lambda ui: [[ui.b("My Apps", "apps:0", "apps")]])
 
     # ---- deploy existing app from GitHub ----
@@ -991,57 +1365,74 @@ async def wz_after_branch_cb(update, ctx, f):
 
 # =============================================================== 24/7 monitor
 async def monitor_job(ctx: ContextTypes.DEFAULT_TYPE):
-    if not ctx.application.bot_data.get("monitor", config.AUTO_RESTART_CRASHED):
-        return
+    """Restart crashed dynos for every linked Heroku account that has auto-restart ON."""
     last = ctx.application.bot_data.setdefault("last_restart", {})
     try:
-        names = config.WATCH_APPS or [x["name"] for x in await hk.apps()]
-    except HerokuError as e:
-        log.warning("Monitor: cannot list apps: %s", e)
+        workspaces = await store.all_workspaces(monitor_only=True)
+    except Exception as e:
+        log.warning("Monitor: DB error: %s", e)
         return
-    for app in names:
+    for ws in workspaces:
         try:
-            for d in [x for x in await hk.dynos(app) if x["state"] == "crashed"]:
-                key = f"{app}/{d['name']}"
-                if time.time() - last.get(key, 0) < 15 * 60:  # avoid restart loops
-                    continue
-                await hk.restart_dyno(app, d["name"])
-                last[key] = time.time()
-                for uid in config.OWNER_IDS:
-                    await post(ctx, uid, txt(f":alert: <b>{esc(app)}</b> dyno <code>{esc(d['name'])}</code> crashed. "
-                                             f"I restarted it automatically.",
-                                             lambda ui: [[ui.b("Open app", f"app:{app}", "apps")]]))
+            cli = client_for(ws)
+        except HerokuError:
+            continue
+        token = _cur_hk.set(cli)
+        try:
+            for app in [x["name"] for x in await hk.apps()]:
+                for d in [x for x in await hk.dynos(app) if x["state"] == "crashed"]:
+                    key = f"{ws['_id']}/{app}/{d['name']}"
+                    if time.time() - last.get(key, 0) < 15 * 60:  # avoid restart loops
+                        continue
+                    await hk.restart_dyno(app, d["name"])
+                    last[key] = time.time()
+                    for uid in [ws["_id"]] + list(ws.get("admins", [])):
+                        user = await store.get_user(uid)
+                        ctx.application.bot_data.setdefault("prem", {})[uid] = bool((user or {}).get("premium"))
+                        try:
+                            await post(ctx, uid, txt(
+                                f":alert: <b>{esc(app)}</b> dyno <code>{esc(d['name'])}</code> crashed. "
+                                f"I restarted it automatically.",
+                                lambda ui, app=app, ws_id=ws["_id"]: [[ui.b("Open app", f"app:{app}", "apps")]]))
+                        except Exception as e:
+                            log.warning("Monitor notify failed for %s: %s", uid, e)
         except HerokuError as e:
-            log.warning("Monitor %s: %s", app, e)
+            log.warning("Monitor workspace %s: %s", ws["_id"], e)
+        finally:
+            _cur_hk.reset(token)
 
 
 # =============================================================== startup
 async def post_init(application: Application):
     me = await application.bot.get_me()
     log.info("Connected to Telegram as @%s (id=%s)", me.username, me.id)
-    try:
-        acc = await hk.account()
-        log.info("Heroku API key OK: %s", acc["email"])
-    except HerokuError as e:
-        log.error("Heroku API key problem: %s", e)
+    await store.init()
+    log.info("Connected to MongoDB")
+    if config.HEROKU_API_KEY:  # backwards compatible: auto-link the first owner's account
+        owner = config.OWNER_IDS[0]
+        if not await store.get_workspace(owner):
+            tmp = Heroku(config.HEROKU_API_KEY)
+            try:
+                acc = await tmp.account()
+                await store.set_user(owner, name="Owner", username="", active=owner)
+                await store.set_workspace(owner, config.HEROKU_API_KEY, acc["email"], "Owner", config.AUTO_RESTART_CRASHED)
+                log.info("Owner Heroku account linked from HEROKU_API_KEY: %s", acc["email"])
+            except HerokuError as e:
+                log.error("HEROKU_API_KEY problem: %s", e)
+            finally:
+                await tmp.close()
     await application.bot.set_my_commands([
         BotCommand("start", "Main menu"), BotCommand("apps", "My apps"), BotCommand("new", "Create & deploy a new app"),
-        BotCommand("logs", "Logs: /logs app [lines]"), BotCommand("cancel", "Cancel current action"),
+        BotCommand("logs", "Logs: /logs app [lines]"), BotCommand("addadmin", "Add an admin: /addadmin id"),
+        BotCommand("admins", "List admins"), BotCommand("cancel", "Cancel current action"),
         BotCommand("id", "Show my Telegram ID")])
     if config.STARTUP_NOTIFY:
+        await glog(application.bot, "🟢 <b>Bot started.</b>")
         for uid in config.OWNER_IDS:
             try:
-                await post_startup(application, uid)
+                await application.bot.send_message(uid, "Bot is online. Send /start")
             except Exception as e:
                 log.warning("Startup message failed (%s). Send /start to the bot first.", e)
-
-
-async def post_startup(application: Application, uid: int):
-    class _Ctx:  # minimal context for post()
-        def __init__(self, app):
-            self.application = app
-            self.bot = app.bot
-    await post(_Ctx(application), uid, lambda ui: (ui.t(":ok: <b>Bot is online.</b>"), [[ui.b("Open menu", "home", "star", "primary")]]))
 
 
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1058,16 +1449,19 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE):
 
 def main():
     app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).build()
+    PRIVATE = filters.ChatType.PRIVATE
 
-    app.add_handler(TypeHandler(Update, track), group=-2)           # premium detection + logging only
-    app.add_handler(CommandHandler("id", cmd_id))                    # works for everyone
-    for name, fn in {"start": cmd_start, "menu": cmd_start, "apps": cmd_apps, "new": cmd_new,
-                     "cancel": cmd_cancel, "logs": cmd_logs, "help": cmd_help}.items():
-        app.add_handler(CommandHandler(name, fn, filters=OWNER))
-    app.add_handler(MessageHandler(filters.Document.ALL & OWNER, on_document))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & OWNER, on_text))
-    app.add_handler(MessageHandler(filters.ALL & ~OWNER & filters.ChatType.PRIVATE, not_owner))
-    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(CommandHandler("id", cmd_id))                                  # everyone, anywhere
+    app.add_handler(CommandHandler("setlogger", cmd_setlogger))                    # owner, inside the log group
+    cmds = {"start": cmd_start, "menu": cmd_start, "help": cmd_help, "apps": cmd_apps, "new": cmd_new,
+            "cancel": cmd_cancel, "logs": cmd_logs, "addadmin": cmd_addadmin, "rmadmin": cmd_rmadmin,
+            "admins": cmd_admins, "stats": cmd_owner, "users": cmd_owner, "ban": cmd_ban, "unban": cmd_unban,
+            "broadcast": cmd_broadcast}
+    for name, fn in cmds.items():
+        app.add_handler(CommandHandler(name, authed(fn), filters=PRIVATE))
+    app.add_handler(MessageHandler(filters.Document.ALL & PRIVATE, authed(on_document)))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & PRIVATE, authed(on_text)))
+    app.add_handler(CallbackQueryHandler(authed(on_button)))
     app.add_error_handler(on_error)
 
     app.job_queue.run_repeating(monitor_job, interval=config.MONITOR_INTERVAL * 60, first=60)

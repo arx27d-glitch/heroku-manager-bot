@@ -73,6 +73,9 @@ class Heroku:
             return None
         return r.json()
 
+    async def close(self):
+        await self._client.aclose()
+
     # ---------- Account / apps ----------
     async def account(self):
         return await self._req("GET", "/account")

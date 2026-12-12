@@ -1,23 +1,95 @@
 {
   "name": "Heroku Manager Telegram Bot",
-  "description": "Control your whole Heroku account from Telegram: create and deploy apps from GitHub, config vars, restart, scale, logs, add-ons, domains, rollback and auto-restart.",
-  "keywords": ["telegram", "bot", "heroku", "manager"],
+  "description": "Multi-user Telegram bot to control Heroku: each user links their own API key, co-admins, MongoDB storage, logger group, deploy from GitHub.",
+  "keywords": [
+    "telegram",
+    "bot",
+    "heroku",
+    "manager"
+  ],
   "stack": "heroku-26",
   "env": {
-    "BOT_TOKEN": { "description": "Bot token from @BotFather", "required": true },
-    "HEROKU_API_KEY": { "description": "Heroku API key (heroku authorizations:create)", "required": true },
-    "OWNER_ID": { "description": "Your numeric Telegram user ID (comma separated for several owners)", "required": true },
-    "SELF_APP_NAME": { "description": "Name of the Heroku app this bot runs on (protects it from being stopped/deleted)", "required": false },
-    "GITHUB_TOKEN": { "description": "GitHub token, only for deploying PRIVATE repos", "required": false },
-    "DEFAULT_REGION": { "description": "Default region for new apps: us or eu", "value": "us", "required": false },
-    "DEFAULT_STACK": { "description": "Stack for new apps", "value": "heroku-26", "required": false },
-    "PREMIUM_MODE": { "description": "auto, on or off: premium emojis", "value": "auto", "required": false },
-    "AUTO_RESTART_CRASHED": { "description": "Restart crashed dynos automatically (true/false)", "value": "true", "required": false },
-    "MONITOR_INTERVAL": { "description": "Crash check interval in minutes", "value": "5", "required": false },
-    "WATCH_APPS": { "description": "Only monitor these apps (comma separated). Empty = all.", "required": false },
-    "LOG_LINES": { "description": "Default number of log lines", "value": "100", "required": false },
-    "STARTUP_NOTIFY": { "description": "Send a message when the bot starts", "value": "true", "required": false }
+    "BOT_TOKEN": {
+      "description": "Bot token from @BotFather",
+      "required": true
+    },
+    "OWNER_ID": {
+      "description": "Your numeric Telegram user ID (bot owner, can ban/broadcast)",
+      "required": true
+    },
+    "MONGODB_URI": {
+      "description": "MongoDB connection string (free MongoDB Atlas M0 works)",
+      "required": true
+    },
+    "ENCRYPTION_KEY": {
+      "description": "Fernet key that encrypts users' Heroku API keys (recommended)",
+      "required": false
+    },
+    "LOG_GROUP_ID": {
+      "description": "Logger group chat ID (or send /setlogger inside the group)",
+      "required": false
+    },
+    "HEROKU_API_KEY": {
+      "description": "Optional: auto-links the owner's Heroku account",
+      "required": false
+    },
+    "MAX_ADMINS": {
+      "description": "Max co-admins per Heroku account",
+      "value": "5",
+      "required": false
+    },
+    "SELF_APP_NAME": {
+      "description": "Name of the Heroku app this bot runs on (protects it from being stopped/deleted)",
+      "required": false
+    },
+    "GITHUB_TOKEN": {
+      "description": "GitHub token, only for deploying PRIVATE repos",
+      "required": false
+    },
+    "DEFAULT_REGION": {
+      "description": "Default region for new apps: us or eu",
+      "value": "us",
+      "required": false
+    },
+    "DEFAULT_STACK": {
+      "description": "Stack for new apps",
+      "value": "heroku-26",
+      "required": false
+    },
+    "PREMIUM_MODE": {
+      "description": "auto, on or off: premium emojis",
+      "value": "auto",
+      "required": false
+    },
+    "AUTO_RESTART_CRASHED": {
+      "description": "Restart crashed dynos automatically (true/false)",
+      "value": "true",
+      "required": false
+    },
+    "MONITOR_INTERVAL": {
+      "description": "Crash check interval in minutes",
+      "value": "5",
+      "required": false
+    },
+    "LOG_LINES": {
+      "description": "Default number of log lines",
+      "value": "100",
+      "required": false
+    },
+    "STARTUP_NOTIFY": {
+      "description": "Send a message when the bot starts",
+      "value": "true",
+      "required": false
+    }
   },
-  "formation": { "worker": { "quantity": 1 } },
-  "buildpacks": [{ "url": "heroku/python" }]
+  "formation": {
+    "worker": {
+      "quantity": 1
+    }
+  },
+  "buildpacks": [
+    {
+      "url": "heroku/python"
+    }
+  ]
 }
