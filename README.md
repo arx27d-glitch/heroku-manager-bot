@@ -1,137 +1,86 @@
-# 🤖 Heroku Manager Telegram Bot
+# Heroku Manager Telegram Bot
 
-Telegram se apna **poora Heroku account** 24/7 control karo: restart, redeploy, logs, config vars, scaling, rollback. Agar koi dyno crash ho jaye to bot use **khud restart** karke aapko batata hai.
+Control your **entire Heroku account from Telegram**, 24/7. You never need to open the Heroku dashboard again.
 
-Bot Heroku ke **official Platform API** se kaam karta hai. Isliye email, password ya OTP dene ki zaroorat nahi hai, aur roz re-login bhi nahi karna padta. Ek baar API key daal do, phir bot hamesha chalta rahega.
+- **New App wizard**: name, region, GitHub repo, branch, environment variables, then one tap to create, build, deploy and start.
+- **Deploy from GitHub** into any existing app.
+- **Config vars**: paste `KEY=value` lines or send a `.env` file; view, edit, delete.
+- Restart, redeploy, logs, scale dynos, stop/start, maintenance mode.
+- Releases and rollback, add-ons, custom domains, stack and buildpacks, rename and delete apps.
+- Auto-restart of crashed dynos with a notification.
+- Premium-looking UI: colored buttons and **Telegram Premium custom emojis** (normal emojis when the owner has no Premium).
 
----
+The bot uses the official Heroku Platform API with an **API key**. It never needs your email, password or OTP, and it never has to re-login.
 
-## 1. Teen cheezein chahiye
+## 1. Required variables
 
-| Variable | Kahan se milega |
+| Variable | Where to get it |
 |---|---|
-| `BOT_TOKEN` | Telegram par **@BotFather** → `/newbot` |
-| `OWNER_ID` | Telegram par **@userinfobot** ko message karo, woh aapka numeric ID batayega |
-| `HEROKU_API_KEY` | Neeche dekho 👇 |
+| `BOT_TOKEN` | Telegram, @BotFather, `/newbot` |
+| `OWNER_ID` | Telegram, message @userinfobot (or send `/id` to your bot) |
+| `HEROKU_API_KEY` | `heroku authorizations:create -d "Telegram bot"` (token does not expire) or Dashboard, Account settings, API Key |
 
-### Heroku API key kaise nikale (expire nahi hoti)
+## 2. Deploy
 
-**Tarika A — Heroku CLI (recommended):**
+1. Upload **all files** (including the hidden `.python-version` and `.gitignore`) to the **root** of a GitHub repo.
+2. Heroku: New app, stack **heroku-26**, Settings, Config Vars: add the 3 required variables (plus `SELF_APP_NAME` = your app name).
+3. Deploy tab: Deploy Branch.
+4. Resources tab: turn **worker** ON.
+5. Send `/start` to your bot.
+
+CLI alternative:
 ```bash
-heroku login
-heroku authorizations:create -d "Telegram Manager Bot"
-```
-Output mein `Token:` wali value hi aapki `HEROKU_API_KEY` hai.
-
-**Tarika B — Dashboard:**
-Heroku Dashboard → **Account Settings** → **API Key** → *Reveal*.
-
-> Ye key kisi ko mat dena. Agar leak ho jaye to `heroku authorizations:revoke <id>` karo ya Dashboard se regenerate karo.
-
----
-
-## 2. Heroku par deploy karo
-
-> **Stack:** Ye bot **heroku-26** stack par chalta hai (Python 3.13). Agar aapka app abhi heroku-24 par hai, to Dashboard → Settings → Stack mein upgrade karo, ya `heroku stack:set heroku-26 -a <app>` chalao, phir dobara deploy karo.
-
-### Option 1 — Heroku CLI
-```bash
-git init && git add . && git commit -m "heroku manager bot"
 heroku create my-heroku-manager-bot --stack heroku-26
-heroku config:set BOT_TOKEN=xxx HEROKU_API_KEY=xxx OWNER_ID=123456789 SELF_APP_NAME=my-heroku-manager-bot
-git push heroku main
-heroku ps:scale worker=1
-heroku logs --tail
+heroku config:set BOT_TOKEN=xxx HEROKU_API_KEY=xxx OWNER_ID=123 SELF_APP_NAME=my-heroku-manager-bot
+git push heroku main && heroku ps:scale worker=1
 ```
 
-### Option 2 — GitHub + Dashboard
-1. Ye folder apne GitHub repo mein upload karo.
-2. Heroku Dashboard → **New → Create new app**.
-3. **Settings → Config Vars** mein upar wale variables daalo.
-4. **Deploy → GitHub** connect karke **Deploy Branch** dabao.
-5. **Resources** tab mein `worker` dyno ko **ON** karo (web dyno ki zaroorat nahi hai).
+## 3. All variables
 
-Phir Telegram par apne bot ko `/start` bhejo.
+| Variable | Default | Purpose |
+|---|---|---|
+| `BOT_TOKEN`, `HEROKU_API_KEY`, `OWNER_ID` | required | See above. Several owners: `111,222` |
+| `SELF_APP_NAME` | empty | App the bot runs on. Protects it from stop, delete, rename and scale-to-0 |
+| `GITHUB_TOKEN` | empty | Only for deploying **private** repos (needs repo read access) |
+| `DEFAULT_REGION` | `us` | `us` or `eu` for new apps |
+| `DEFAULT_STACK` | `heroku-26` | Stack for new apps |
+| `PREMIUM_MODE` | `auto` | `auto` detects the owner's Premium, `on` forces, `off` disables custom emojis |
+| `AUTO_RESTART_CRASHED` | `true` | Restart crashed dynos |
+| `MONITOR_INTERVAL` | `5` | Minutes between crash checks |
+| `WATCH_APPS` | all | Comma separated apps to monitor |
+| `LOG_LINES` | `100` | Default log lines |
+| `STARTUP_NOTIFY` | `true` | Message the owner when the bot starts |
 
-> **24/7 note:** Bot `worker` dyno par chalta hai, jo sleep nahi hota. Eco plan mein ek worker poore mahine (~744 ghante) ke liye kaafi hai, lekin ye eco hours aapke dusre eco apps ke saath share hote hain. Heroku har dyno ko roz ek baar khud restart karta hai. Bot 30–40 second mein wapas aa jaata hai, aur API key par iska koi asar nahi padta.
+## 4. Using the bot
 
----
+Send `/start` and use the buttons.
 
-## 3. Saare Variables
+- **New App**: follow the 5 steps. Paste your variables as `KEY=value` lines, or send a `.env` file. Your messages with secrets are deleted automatically.
+- **My Apps**, then pick an app: every action is a button (Restart, Redeploy, Deploy from GitHub, Logs, Dynos/Scale, Config Vars, Releases, Add-ons, Domains, Maintenance, Stack/Buildpacks, Stop/Start All, Rename, Delete).
+- Dangerous actions (delete, stop, rollback, remove add-on) always ask for confirmation.
+- Commands: `/start` `/apps` `/new` `/logs app [lines]` `/cancel` `/id`.
 
-| Variable | Zaroori? | Default | Kaam |
-|---|---|---|---|
-| `BOT_TOKEN` | ✅ | — | Telegram bot token |
-| `HEROKU_API_KEY` | ✅ | — | Heroku API key |
-| `OWNER_ID` | ✅ | — | Aapka Telegram ID. Kai ho to comma se alag: `111,222` |
-| `SELF_APP_NAME` | ❌ | — | Jis app par bot chal raha hai. Isse bot galti se khud ko band nahi karta |
-| `AUTO_RESTART_CRASHED` | ❌ | `true` | Crashed dynos ko auto-restart karna hai ya nahi |
-| `MONITOR_INTERVAL` | ❌ | `5` | Kitne minute mein crash check ho |
-| `WATCH_APPS` | ❌ | saare | Sirf in apps ko monitor karo: `app1,app2` |
-| `LOG_LINES` | ❌ | `100` | `/logs` mein default kitni lines aayein |
-| `STARTUP_NOTIFY` | ❌ | `true` | Bot start hone par aapko message aaye ya nahi |
+## 5. Premium emojis and colored buttons
 
----
+- Colored buttons (blue, green, red) use Bot API 9.4+ and work for everyone.
+- Custom emojis in bot messages and on buttons only render when the **bot owner (the Telegram account that created the bot) has Telegram Premium**. The bot detects it automatically from your messages. Send `/start` once so it knows.
+- If Telegram rejects the custom emojis, the bot falls back to normal emojis by itself.
+- Your emoji IDs are in `premium_emojis.json`. Edit the `NAMES` table in `ui.py` to change which emoji is used where.
 
-## 4. Saare Commands
+## 6. Troubleshooting
 
-| Command | Kaam |
+| In the logs | Meaning |
 |---|---|
-| `/apps` | Saare apps buttons ke saath dikhaye. Tap karke Restart / Redeploy / Logs / Maintenance |
-| `/app <app>` | App ki info aur control menu |
-| `/restart <app>` | Saare dynos restart |
-| `/restart <app> web.1` | Sirf ek dyno restart |
-| `/redeploy <app>` | Current code dobara deploy (nayi release) |
-| `/deploy <app> <user/repo> [branch]` | Public GitHub repo ka latest code build karke deploy |
-| `/builds <app>` | Last 5 builds ka status |
-| `/logs <app> [lines]` | Logs. Lambe hon to .txt file aati hai |
-| `/dynos <app>` | Dynos ka status (🟢 up, 🔴 crashed...) |
-| `/scale <app> <type> <qty>` | Jaise `/scale myapp worker 1` |
-| `/stop <app> [type]` | App band karo (scale 0) |
-| `/startapp <app> [type] [qty]` | App chalu karo |
-| `/maintenance <app> on\|off` | Maintenance mode |
-| `/config <app>` | Config vars (values chhupi rehti hain) |
-| `/getvar <app> <KEY>` | Ek variable ki poori value |
-| `/setvar <app> <KEY> <VALUE>` | Variable set karo. Aapka message chat se delete ho jaata hai |
-| `/delvar <app> <KEY>` | Variable delete karo |
-| `/releases <app>` | Last 10 releases |
-| `/rollback <app> <version>` | Purani release par wapas jao, jaise `/rollback myapp v42` |
-| `/account` | Heroku account info |
-| `/monitor on\|off\|status` | Crash auto-restart ON/OFF |
-| `/help` | Saare commands |
+| Nothing from `bot.py` | Worker is OFF (Resources tab) |
+| `[CONFIG ERROR]` | Fix the variable it names |
+| `Connected to Telegram as @name` | Running. Make sure you message that bot |
+| `Non-owner message from user_id=...` | `OWNER_ID` is wrong |
+| `CONFLICT` | The same token is running elsewhere |
+| `Heroku API key problem` | Regenerate `HEROKU_API_KEY` |
+| Build failed | Files must be in the repo root; check `.python-version` exists |
 
----
+## 7. Security
 
-## 5. Bot reply nahi de raha? (Troubleshooting)
-
-1. **Worker ON hai?** Resources tab → `worker python bot.py` ka toggle ON hona chahiye. GitHub se deploy karne par Heroku ise khud ON nahi karta.
-2. **Logs dekho:** Dashboard → More → View logs (ya `heroku logs --tail`).
-
-| Logs mein ye dikhe | Matlab / Fix |
-|---|---|
-| Kuch bhi `bot.py` ka nahi | Worker OFF hai, upar step 1 dekho |
-| `[CONFIG ERROR] ...` | Jo variable likha hai use sahi karo |
-| `✅ Telegram se connect ho gaya: @xyz` | Bot chal raha hai. Check karo ki aap **@xyz** ko hi message kar rahe ho |
-| `Non-owner message from user_id=...` | `OWNER_ID` galat hai. Logs wala number daalo |
-| `CONFLICT` | Same token kahin aur bhi chal raha hai, wahan band karo |
-| `Unauthorized` / `InvalidToken` | `BOT_TOKEN` galat hai |
-| `Heroku API key mein problem` | `HEROKU_API_KEY` dobara banao |
-| `Build failed` | Saari files (Procfile, requirements.txt) repo ke **root** mein honi chahiye, kisi folder ke andar nahi |
-
-`/id` command sabke liye kaam karta hai. Isse apna Telegram ID dekh sakte ho.
-
-## 6. Security
-
-- Bot **sirf `OWNER_ID`** wale users ki baat sunta hai. Baaki logon ko sirf unka ID dikhta hai.
-- `/config` mein values masked dikhti hain.
-- Bot apne hi app ko `/stop` ya scale 0 nahi karta (agar `SELF_APP_NAME` set hai).
-- Apni API key kabhi chat mein ya GitHub par public mat karna. Use sirf Config Vars mein rakho.
-
-## Files
-
-```
-bot.py          → Telegram commands, buttons, 24/7 monitor
-heroku_api.py   → Heroku Platform API client
-config.py       → Environment variables
-requirements.txt, Procfile, .python-version, app.json, .env.example
-```
+- Only `OWNER_ID` users can use the bot; everyone else only gets their own ID.
+- The Heroku API key gives full account access. Keep it only in Config Vars. Revoke with `heroku authorizations:revoke`.
+- Treat the bot token like a password.
